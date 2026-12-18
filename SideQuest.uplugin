@@ -1,0 +1,24 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0.0",
+	"FriendlyName": "SideQuest",
+	"Description": "Leaderboards, achievements, screenshots and the signed-in player for games on SideQuest game stations.",
+	"Category": "Online Platform",
+	"CreatedBy": "SideQuest",
+	"CreatedByURL": "https://side-quest.bar",
+	"DocsURL": "https://github.com/SideQuestBar/gs-sdk-unreal#readme",
+	"MarketplaceURL": "",
+	"SupportURL": "https://github.com/SideQuestBar/gs-sdk-unreal/issues",
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "SideQuest",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [ "Win64", "Linux", "Mac" ]
+		}
+	]
+}
