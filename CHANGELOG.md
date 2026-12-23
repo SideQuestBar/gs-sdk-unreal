@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
 - `Detail` in `SubmitScore`, its Blueprint node and `FSideQuestLeaderboardEntry`: a short text about the run (the car, the character), shown in parentheses next to the score.
 
