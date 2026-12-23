@@ -67,7 +67,7 @@ public:
 	UFUNCTION(BlueprintPure, Category = "SideQuest")
 	FString GetGameId() const { return GameId; }
 
-	/** The launch option the player picked (1, 2, …), or 0. */
+	/** The launch option the player picked (1, 2, ...), or 0. */
 	UFUNCTION(BlueprintPure, Category = "SideQuest")
 	int32 GetLaunchOption() const { return LaunchOption; }
 
@@ -77,7 +77,8 @@ public:
 
 	/**
 	 * Sets by hand what the station's environment variables normally provide:
-	 * to try a test token in the editor.
+	 * to try a test token in the editor. The player and the game's id come from
+	 * the token when they are left out.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "SideQuest")
 	void Configure(const FSideQuestSettings& Settings);
@@ -112,7 +113,7 @@ public:
 	 * Submits a score for the signed-in player. Only their best per ranking is
 	 * kept, so send every score: the answer says where it improved. A time is
 	 * sent in milliseconds.
-	 * @param MetadataJson     A JSON object up to 1 KiB, kept with the player's best.
+	 * @param MetadataJson     Any JSON up to 1 KiB, kept with the player's best.
 	 * @param InLeaderboardId  Default: the launch option's leaderboard.
 	 * @param Detail           A short text about the run (the car, the character), shown in
 	 *                         parentheses next to the score. Cut to 64 characters.
@@ -129,16 +130,16 @@ public:
 
 	/**
 	 * Unlocks an achievement for the signed-in player. Call it whenever the
-	 * condition is met: once the platform has it, repeating the call answers
-	 * from memory without a request.
+	 * condition is met, every frame if that is simplest: it is sent once, then
+	 * answered from memory.
 	 * @param bNotify  False when the game shows its own "unlocked" message.
 	 */
 	void UnlockAchievement(const FString& AchievementId, FOnAchievement OnDone = nullptr, bool bNotify = true);
 
 	/**
 	 * Reports progress towards an achievement with a goal: the total so far,
-	 * not the increase. Reaching the goal unlocks it. A value that isn't higher
-	 * than the last one sent is answered from memory without a request.
+	 * not the increase. Reaching the goal unlocks it. Call it as often as you
+	 * like: a value that isn't higher than the last one is answered from memory.
 	 */
 	void SetAchievementProgress(const FString& AchievementId, int32 Progress, FOnAchievement OnDone = nullptr, bool bNotify = true);
 
@@ -164,7 +165,7 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "SideQuest")
 	FSideQuestRequestFailedEvent OnRequestFailed;
 
-	/** Seconds before a request is given up. */
+	/** Seconds before an attempt is given up. A screenshot has a minute. */
 	UPROPERTY(BlueprintReadWrite, Category = "SideQuest")
 	float TimeoutSeconds = 10.0f;
 
@@ -174,12 +175,16 @@ public:
 
 private:
 	struct FPendingRequest;
+	struct FAchievementState;
 	using FOnJson = TFunction<void(const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)>;
 
-	void Send(const FString& Verb, const FString& Path, TArray<uint8> Body, const FString& ContentType, int32 MaxRetries, FOnJson OnDone);
+	/** A call with a JSON body, or none. */
+	void Send(const FString& Verb, const FString& Path, const TSharedPtr<FJsonObject>& Body, FOnJson OnDone);
+	void SendBytes(const FString& Verb, const FString& Path, TArray<uint8> Body, const FString& ContentType, int32 MaxRetries, float Timeout, FOnJson OnDone);
 	void Attempt(const TSharedRef<FPendingRequest>& Pending);
 	void Finish(const TSharedRef<FPendingRequest>& Pending, const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json);
-	void SendAchievement(const FString& AchievementId, const FString& Action, const FString& Body, FOnAchievement OnDone);
+	void Report(const FString& AchievementId, int64 Progress, bool bNotify, FOnAchievement OnDone);
+	void SendReport(const TSharedRef<FAchievementState>& State, const FString& AchievementId, int64 Progress, bool bNotify, FOnAchievement OnDone);
 	FSideQuestError Fail(const FString& Code, const FString& Message);
 	FString ResolveLeaderboard(const FString& InLeaderboardId) const;
 
@@ -196,8 +201,11 @@ private:
 	int32 LaunchOption = 0;
 	FString LeaderboardId;
 
-	/** What the platform already has, so that repeating an unlock costs nothing. */
-	TMap<FString, FSideQuestAchievementResult> Achieved;
+	/** What is known about each achievement, so that calls made every frame aren't a request every frame. */
+	TMap<FString, TSharedPtr<FAchievementState>> Achievements;
+
+	/** The game instance is gone, and with it what the callbacks captured. */
+	bool bOver = false;
 
 	bool bScreenshotPending = false;
 	int32 ScreenshotQuality = 90;

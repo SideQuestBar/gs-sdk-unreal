@@ -41,7 +41,7 @@ public:
 	/**
 	 * Submits a score for the signed-in player. Only their best per ranking is
 	 * kept, so send every score. A time is sent in milliseconds.
-	 * @param MetadataJson   A JSON object up to 1 KiB, kept with the player's best.
+	 * @param MetadataJson   Any JSON up to 1 KiB, kept with the player's best.
 	 * @param LeaderboardId  Default: the launch option's leaderboard.
 	 * @param Detail         A short text about the run (the car, the character), shown in parentheses next to the score. Cut to 64 characters.
 	 */
@@ -124,7 +124,7 @@ class SIDEQUEST_API USideQuestAchievementAction : public USideQuestAsyncAction
 public:
 	/**
 	 * Unlocks an achievement for the signed-in player. Call it whenever the
-	 * condition is met: once the platform has it, nothing is sent again.
+	 * condition is met: it is sent once, then answered from memory.
 	 * @param bNotify  Untick when the game shows its own "unlocked" message.
 	 */
 	UFUNCTION(BlueprintCallable, Category = "SideQuest", meta = (BlueprintInternalUseOnly = "true", WorldContext = "WorldContextObject", DisplayName = "SideQuest Unlock Achievement", AdvancedDisplay = "bNotify"))

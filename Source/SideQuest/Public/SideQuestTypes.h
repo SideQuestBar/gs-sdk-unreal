@@ -20,9 +20,10 @@ enum class ESideQuestPeriod : uint8
 /**
  * What went wrong, or nothing: Code is empty when the call succeeded.
  *
- * Code is the API's code (score_refused, no_player, not_found, …) or one of
+ * Code is the API's code (score_refused, no_player, not_found, ...) or one of
  * the SDK's own: unavailable (no token: not on a station), network, timeout,
- * no_leaderboard, busy.
+ * bad_response, no_leaderboard, busy, or http_ and the status of an error
+ * without a code (a proxy's).
  */
 USTRUCT(BlueprintType)
 struct SIDEQUEST_API FSideQuestError
@@ -120,7 +121,7 @@ struct SIDEQUEST_API FSideQuestLeaderboardEntry
 	UPROPERTY(BlueprintReadOnly, Category = "SideQuest")
 	FString Detail;
 
-	/** The JSON object the game sent with the score; empty when it sent none. */
+	/** The JSON the game sent with the score; empty when it sent none. */
 	UPROPERTY(BlueprintReadOnly, Category = "SideQuest")
 	FString MetadataJson;
 
@@ -237,7 +238,7 @@ struct SIDEQUEST_API FSideQuestAchievementResult
 	UPROPERTY(BlueprintReadOnly, Category = "SideQuest")
 	bool bUnlocked = false;
 
-	/** Unlocked by this call (false when it already was). */
+	/** Unlocked by this call: true for one call only, however often you make it. */
 	UPROPERTY(BlueprintReadOnly, Category = "SideQuest")
 	bool bNewlyUnlocked = false;
 
@@ -311,7 +312,10 @@ struct SIDEQUEST_API FSideQuestMe
 	FDateTime ExpiresAt;
 };
 
-/** What Configure sets by hand, in place of the environment. */
+/**
+ * What Configure sets by hand, in place of the environment. The player and the
+ * game's id come from the token when they are left out.
+ */
 USTRUCT(BlueprintType)
 struct SIDEQUEST_API FSideQuestSettings
 {

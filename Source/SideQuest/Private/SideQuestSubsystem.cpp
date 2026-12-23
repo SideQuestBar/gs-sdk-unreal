@@ -18,6 +18,7 @@
 #include "Interfaces/IHttpRequest.h"
 #include "Interfaces/IHttpResponse.h"
 #include "Kismet/GameplayStatics.h"
+#include "Misc/Base64.h"
 #include "Modules/ModuleManager.h"
 #include "Policies/CondensedJsonPrintPolicy.h"
 #include "Serialization/JsonReader.h"
@@ -29,7 +30,18 @@ DEFINE_LOG_CATEGORY_STATIC(LogSideQuest, Log, All);
 
 namespace SideQuestPrivate
 {
-	static const TCHAR* const UserAgent = TEXT("sqb-gs-sdk-unreal/1.0");
+	static const TCHAR* const UserAgent = TEXT("sqb-gs-sdk-unreal/1.1.0");
+
+	/** An unlock is reported like progress: more than any other. */
+	static constexpr int64 UnlockProgress = MAX_int64;
+	/** How long an achievement the platform refused isn't asked about again. */
+	static constexpr double RefusedSeconds = 60.0;
+	/** A picture takes longer to send than the rest. */
+	static constexpr float UploadSeconds = 60.0f;
+	/** How long to wait for a frame to capture: none is drawn while the window is minimised. */
+	static constexpr float FrameSeconds = 5.0f;
+
+	static const TCHAR* const NoLeaderboard = TEXT("No leaderboard id given, and this launch option has none (SIDEQUEST_LEADERBOARD).");
 
 	static const TCHAR* PeriodName(ESideQuestPeriod Period)
 	{
@@ -114,10 +126,29 @@ namespace SideQuestPrivate
 		{
 			for (const TSharedPtr<FJsonValue>& Value : *Values)
 			{
-				ESideQuestPeriod Period;
-				if (Value.IsValid() && ParsePeriod(Value->AsString(), Period))
+				FString Name;
+				ESideQuestPeriod Period = ESideQuestPeriod::All;
+				if (Value.IsValid() && Value->TryGetString(Name) && ParsePeriod(Name, Period))
 				{
 					Result.Add(Period);
+				}
+			}
+		}
+		return Result;
+	}
+
+	/** The objects of an array; anything else in it is left out. */
+	static TArray<TSharedPtr<FJsonObject>> Objects(const TSharedPtr<FJsonObject>& Json, const TCHAR* Field)
+	{
+		TArray<TSharedPtr<FJsonObject>> Result;
+		const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
+		if (Json.IsValid() && Json->TryGetArrayField(Field, Values) && Values)
+		{
+			for (const TSharedPtr<FJsonValue>& Value : *Values)
+			{
+				if (Value.IsValid() && Value->Type == EJson::Object)
+				{
+					Result.Add(Value->AsObject());
 				}
 			}
 		}
@@ -130,22 +161,65 @@ namespace SideQuestPrivate
 		return FJsonSerializer::Deserialize(Reader, OutJson) && OutJson.IsValid();
 	}
 
-	static FString WriteObject(const TSharedPtr<FJsonObject>& Json)
+	static FString WriteObject(const TSharedRef<FJsonObject>& Json)
 	{
 		FString Out;
-		if (Json.IsValid())
-		{
-			const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
-				TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Out);
-			FJsonSerializer::Serialize(Json.ToSharedRef(), Writer);
-		}
+		const TSharedRef<TJsonWriter<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>> Writer =
+			TJsonWriterFactory<TCHAR, TCondensedJsonPrintPolicy<TCHAR>>::Create(&Out);
+		FJsonSerializer::Serialize(Json, Writer);
 		return Out;
+	}
+
+	// The engine reads and writes objects and arrays. As the field of an object,
+	// a value can be any JSON.
+
+	/** Null when Source isn't JSON. */
+	static TSharedPtr<FJsonValue> ParseValue(const FString& Source)
+	{
+		TSharedPtr<FJsonObject> Holder;
+		return ParseObject(TEXT("{\"v\":") + Source + TEXT("}"), Holder) ? Holder->TryGetField(TEXT("v")) : nullptr;
+	}
+
+	/** A field as JSON, or empty when it is null or missing. */
+	static FString WriteField(const TSharedPtr<FJsonObject>& Json, const TCHAR* Field)
+	{
+		const TSharedPtr<FJsonValue> Value = Json.IsValid() ? Json->TryGetField(Field) : nullptr;
+		if (!Value.IsValid() || Value->IsNull())
+		{
+			return FString();
+		}
+		const TSharedRef<FJsonObject> Holder = MakeShared<FJsonObject>();
+		Holder->SetField(TEXT("v"), Value);
+		return WriteObject(Holder).RightChop(5).LeftChop(1); // {"v":...}
 	}
 
 	static TArray<uint8> Utf8(const FString& Source)
 	{
 		const FTCHARToUTF8 Converted(*Source);
 		return TArray<uint8>(reinterpret_cast<const uint8*>(Converted.Get()), Converted.Length());
+	}
+
+	/** What the token says about who it is for, or null. Whether it is valid is for the platform to say. */
+	static TSharedPtr<FJsonObject> ReadClaims(const FString& Token)
+	{
+		TSharedPtr<FJsonObject> Claims;
+		TArray<FString> Parts;
+		if (Token.ParseIntoArray(Parts, TEXT("."), false) == 3)
+		{
+			// Base64 in its form for URLs, which leaves the padding out.
+			FString Payload = Parts[1].Replace(TEXT("-"), TEXT("+")).Replace(TEXT("_"), TEXT("/"));
+			while (Payload.Len() % 4 != 0)
+			{
+				Payload += TEXT("=");
+			}
+			TArray<uint8> Bytes;
+			if (FBase64::Decode(Payload, Bytes))
+			{
+				Bytes.Add(0);
+				ParseObject(FString(UTF8_TO_TCHAR(reinterpret_cast<const ANSICHAR*>(Bytes.GetData()))), Claims);
+			}
+		}
+		return Claims;
 	}
 
 	static FSideQuestLeaderboard ToLeaderboard(const TSharedPtr<FJsonObject>& Json)
@@ -173,7 +247,7 @@ namespace SideQuestPrivate
 		Entry.Score = Number(Json, TEXT("score"));
 		Entry.AchievedAt = Date(Json, TEXT("achievedAt"));
 		Entry.Detail = Text(Json, TEXT("detail"));
-		Entry.MetadataJson = WriteObject(Object(Json, TEXT("metadata")));
+		Entry.MetadataJson = WriteField(Json, TEXT("metadata"));
 		Entry.bIsMe = Flag(Json, TEXT("me"));
 		return Entry;
 	}
@@ -190,14 +264,19 @@ namespace SideQuestPrivate
 		return Result;
 	}
 
-	static FString Padded(int64 Value, int32 Digits)
+	/** The digits after the point, point included: ".045", or nothing without decimals. */
+	static FString Fraction(int64 Digits, int32 Decimals)
 	{
-		FString Result = FString::Printf(TEXT("%lld"), Value);
-		while (Result.Len() < Digits)
+		if (Decimals == 0)
+		{
+			return FString();
+		}
+		FString Result = FString::Printf(TEXT("%lld"), Digits);
+		while (Result.Len() < Decimals)
 		{
 			Result.InsertAt(0, TEXT('0'));
 		}
-		return Result;
+		return TEXT(".") + Result;
 	}
 
 	static FString SniffContentType(const TArray<uint8>& Bytes)
@@ -225,12 +304,45 @@ struct USideQuestSubsystem::FPendingRequest
 {
 	FString Verb;
 	FString Path;
+	FString Url;
+	FString Authorization;
 	TArray<uint8> Body;
 	FString ContentType;
+	float Timeout = 0.0f;
 	int32 MaxRetries = 0;
 	int32 Attempts = 0;
 	bool bAnswered = false;
 	FOnJson OnDone;
+};
+
+struct USideQuestSubsystem::FAchievementState
+{
+	struct FRefusal
+	{
+		FSideQuestError Error;
+		double At = 0.0;
+	};
+
+	struct FWaiting
+	{
+		FOnAchievement OnDone;
+		bool bNotify = true;
+	};
+
+	/** The platform's last answer, for calls that ask for no more. */
+	TOptional<FSideQuestAchievementResult> Known;
+	/** What it last refused. */
+	FRefusal UnlockRefusal;
+	FRefusal ProgressRefusal;
+
+	/** Whether a request is on its way, and what it reports. */
+	bool bSending = false;
+	int64 Progress = 0;
+	/** The other calls it answers. */
+	TArray<FOnAchievement> Sharing;
+	/** The calls made since then that ask for more, and the most any of them asks for. */
+	TArray<FWaiting> Waiting;
+	int64 Highest = 0;
 };
 
 USideQuestSubsystem* USideQuestSubsystem::Get(const UObject* WorldContextObject)
@@ -259,8 +371,11 @@ void USideQuestSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void USideQuestSubsystem::Deinitialize()
 {
+	// What is on its way still arrives, but there is nobody left to tell.
+	bOver = true;
 	StopWaitingForScreenshot();
 	ScreenshotDone = nullptr;
+	Achievements.Reset();
 	Super::Deinitialize();
 }
 
@@ -277,58 +392,76 @@ void USideQuestSubsystem::Configure(const FSideQuestSettings& Settings)
 	GameId = Settings.GameId;
 	LaunchOption = Settings.LaunchOption;
 	LeaderboardId = Settings.LeaderboardId;
-	Achieved.Reset();
+	Achievements.Reset();
+
+	// A test token comes without the player's id, but says who it is for.
+	const TSharedPtr<FJsonObject> Claims = SideQuestPrivate::ReadClaims(Token);
+	if (PlayerName.IsEmpty())
+	{
+		PlayerName = SideQuestPrivate::Text(Claims, TEXT("name"));
+	}
+	if (PlayerId.IsEmpty())
+	{
+		PlayerId = SideQuestPrivate::Text(Claims, TEXT("sub"));
+	}
+	if (GameId.IsEmpty())
+	{
+		GameId = SideQuestPrivate::Text(Claims, TEXT("game"));
+	}
 }
 
 FString USideQuestSubsystem::FormatScore(double Score, const FSideQuestLeaderboard& Leaderboard)
 {
+	static constexpr int64 Scales[] = { 1, 10, 100, 1000 };
 	const int32 Decimals = FMath::Clamp(Leaderboard.Decimals, 0, 3);
+	const int64 Scale = Scales[Decimals];
+	const TCHAR* const Sign = Score < 0.0 ? TEXT("-") : TEXT("");
+	// No score is larger than this one.
+	const double Size = FMath::Min(FMath::Abs(Score), 9007199254740991.0);
+
 	if (Leaderboard.bIsTime)
 	{
-		const double Ms = FMath::Abs(Score);
 		// Truncated, like a stopwatch: 59.9996 s never shows as 1:00.000.
-		const int64 Units = static_cast<int64>(FMath::FloorToDouble(Ms / FMath::Pow(10.0, 3 - Decimals)));
-		const int64 Scale = static_cast<int64>(FMath::Pow(10.0, Decimals));
-		const int64 Total = static_cast<int64>(FMath::FloorToDouble(Ms / 1000.0));
-		const int32 Hours = static_cast<int32>(Total / 3600);
-		const int32 Minutes = static_cast<int32>(Total % 3600 / 60);
+		const int64 Units = static_cast<int64>(Size / static_cast<double>(1000 / Scale));
+		const int64 Total = Units / Scale;
+		const int64 Hours = Total / 3600;
+		const int32 Minutes = static_cast<int32>(Total / 60 % 60);
 		const int32 Seconds = static_cast<int32>(Total % 60);
-		FString Result = Score < 0.0 ? TEXT("-") : TEXT("");
-		Result += Hours > 0 ? FString::Printf(TEXT("%d:%02d:%02d"), Hours, Minutes, Seconds) : FString::Printf(TEXT("%d:%02d"), Minutes, Seconds);
-		if (Decimals > 0)
-		{
-			Result += TEXT(".") + SideQuestPrivate::Padded(Units % Scale, Decimals);
-		}
-		return Result;
+		const FString Clock = Hours > 0
+			? FString::Printf(TEXT("%lld:%02d:%02d"), Hours, Minutes, Seconds)
+			: FString::Printf(TEXT("%d:%02d"), Minutes, Seconds);
+		return Sign + Clock + SideQuestPrivate::Fraction(Units % Scale, Decimals);
 	}
 
-	const int64 Scale = static_cast<int64>(FMath::Pow(10.0, Decimals));
-	const int64 Scaled = static_cast<int64>(FMath::RoundToDouble(FMath::Abs(Score) * static_cast<double>(Scale)));
-	const FString Whole = FString::Printf(TEXT("%lld"), Scaled / Scale);
-	const FString Fraction = Decimals > 0 ? SideQuestPrivate::Padded(Scaled % Scale, Decimals) : FString();
-	FString Grouped;
-	for (int32 Index = 0; Index < Whole.Len(); ++Index)
+	const int64 Whole = static_cast<int64>(Size);
+	const double Rest = (Size - static_cast<double>(Whole)) * static_cast<double>(Scale);
+	int64 Units = Whole * Scale + static_cast<int64>(Rest);
+	// Halves go up, like on the website, by the digits a score is written with:
+	// the double nearest to 1.005 is a hair less. This division gives that same
+	// double, as long as its numbers are exact.
+	const bool bUp = Units < (int64(1) << 51)
+		? Size >= (2.0 * static_cast<double>(Units) + 1.0) / (2.0 * static_cast<double>(Scale))
+		: FMath::Frac(Rest) >= 0.5;
+	if (bUp)
 	{
-		if (Index > 0 && (Whole.Len() - Index) % 3 == 0)
-		{
-			Grouped += TEXT(",");
-		}
-		Grouped.AppendChar(Whole[Index]);
+		++Units;
 	}
-	FString Result = Score < 0.0 ? TEXT("-") + Grouped : Grouped;
-	if (!Fraction.IsEmpty())
+
+	FString Number = FString::Printf(TEXT("%lld"), Units / Scale);
+	for (int32 Index = Number.Len() - 3; Index > 0; Index -= 3)
 	{
-		Result += TEXT(".") + Fraction;
+		Number.InsertAt(Index, TEXT(','));
 	}
+	Number = Sign + Number + SideQuestPrivate::Fraction(Units % Scale, Decimals);
 	const FString Unit = Leaderboard.Unit.TrimStartAndEnd();
-	return Unit.IsEmpty() ? Result : Result + TEXT(" ") + Unit;
+	return Unit.IsEmpty() ? Number : Number + TEXT(" ") + Unit;
 }
 
 // --- Calls -------------------------------------------------------------------
 
 void USideQuestSubsystem::GetMe(FOnMe OnDone)
 {
-	Send(TEXT("GET"), TEXT("/me"), {}, FString(), Retries, [OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
+	Send(TEXT("GET"), TEXT("/me"), nullptr, [OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
 	{
 		FSideQuestMe Me;
 		if (Error.IsOk())
@@ -355,19 +488,12 @@ void USideQuestSubsystem::GetMe(FOnMe OnDone)
 
 void USideQuestSubsystem::GetLeaderboards(FOnLeaderboards OnDone)
 {
-	Send(TEXT("GET"), TEXT("/leaderboards"), {}, FString(), Retries, [OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
+	Send(TEXT("GET"), TEXT("/leaderboards"), nullptr, [OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
 	{
 		TArray<FSideQuestLeaderboard> Boards;
-		const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
-		if (Error.IsOk() && Json->TryGetArrayField(TEXT("leaderboards"), Values) && Values)
+		for (const TSharedPtr<FJsonObject>& Item : SideQuestPrivate::Objects(Json, TEXT("leaderboards")))
 		{
-			for (const TSharedPtr<FJsonValue>& Value : *Values)
-			{
-				if (Value.IsValid() && Value->Type == EJson::Object)
-				{
-					Boards.Add(SideQuestPrivate::ToLeaderboard(Value->AsObject()));
-				}
-			}
+			Boards.Add(SideQuestPrivate::ToLeaderboard(Item));
 		}
 		if (OnDone)
 		{
@@ -381,9 +507,10 @@ void USideQuestSubsystem::GetLeaderboard(FOnLeaderboard OnDone, ESideQuestPeriod
 	const FString Id = ResolveLeaderboard(InLeaderboardId);
 	if (Id.IsEmpty())
 	{
+		const FSideQuestError Error = Fail(TEXT("no_leaderboard"), SideQuestPrivate::NoLeaderboard);
 		if (OnDone)
 		{
-			OnDone(Fail(TEXT("no_leaderboard"), TEXT("No leaderboard id given, and this launch option has none (SIDEQUEST_LEADERBOARD).")), FSideQuestLeaderboardPage());
+			OnDone(Error, FSideQuestLeaderboardPage());
 		}
 		return;
 	}
@@ -402,7 +529,7 @@ void USideQuestSubsystem::GetLeaderboard(FOnLeaderboard OnDone, ESideQuestPeriod
 		Path += FString::Printf(TEXT("&offset=%d"), Offset);
 	}
 
-	Send(TEXT("GET"), Path, {}, FString(), Retries, [OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
+	Send(TEXT("GET"), Path, nullptr, [OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
 	{
 		FSideQuestLeaderboardPage Page;
 		if (Error.IsOk())
@@ -411,16 +538,9 @@ void USideQuestSubsystem::GetLeaderboard(FOnLeaderboard OnDone, ESideQuestPeriod
 			SideQuestPrivate::ParsePeriod(SideQuestPrivate::Text(Json, TEXT("period")), Page.Period);
 			Page.PeriodKey = SideQuestPrivate::Text(Json, TEXT("periodKey"));
 			Page.Total = static_cast<int32>(SideQuestPrivate::Number(Json, TEXT("total")));
-			const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
-			if (Json->TryGetArrayField(TEXT("entries"), Values) && Values)
+			for (const TSharedPtr<FJsonObject>& Item : SideQuestPrivate::Objects(Json, TEXT("entries")))
 			{
-				for (const TSharedPtr<FJsonValue>& Value : *Values)
-				{
-					if (Value.IsValid() && Value->Type == EJson::Object)
-					{
-						Page.Entries.Add(SideQuestPrivate::ToEntry(Value->AsObject()));
-					}
-				}
+				Page.Entries.Add(SideQuestPrivate::ToEntry(Item));
 			}
 			const TSharedPtr<FJsonObject> Me = SideQuestPrivate::Object(Json, TEXT("me"));
 			Page.bHasMe = Me.IsValid();
@@ -438,52 +558,42 @@ void USideQuestSubsystem::GetLeaderboard(FOnLeaderboard OnDone, ESideQuestPeriod
 
 void USideQuestSubsystem::SubmitScore(double Score, FOnScore OnDone, const FString& MetadataJson, const FString& InLeaderboardId, const FString& Detail)
 {
-	const auto Refuse = [this, &OnDone](const TCHAR* Code, const TCHAR* Message)
-	{
-		const FSideQuestError Error = Fail(Code, Message);
-		if (OnDone)
-		{
-			OnDone(Error, FSideQuestScoreResult());
-		}
-	};
-
 	const FString Id = ResolveLeaderboard(InLeaderboardId);
+	const TSharedPtr<FJsonValue> Metadata = MetadataJson.IsEmpty() ? nullptr : SideQuestPrivate::ParseValue(MetadataJson);
+	FSideQuestError Refused;
 	if (Id.IsEmpty())
 	{
-		Refuse(TEXT("no_leaderboard"), TEXT("No leaderboard id given, and this launch option has none (SIDEQUEST_LEADERBOARD)."));
-		return;
+		Refused = Fail(TEXT("no_leaderboard"), SideQuestPrivate::NoLeaderboard);
 	}
-	if (!FMath::IsFinite(Score))
+	else if (!FMath::IsFinite(Score))
 	{
-		Refuse(TEXT("score_refused"), TEXT("The score must be a finite number."));
+		Refused = Fail(TEXT("score_refused"), TEXT("The score must be a finite number."));
+	}
+	else if (!MetadataJson.IsEmpty() && !Metadata.IsValid())
+	{
+		Refused = Fail(TEXT("score_refused"), TEXT("metadata must be JSON."));
+	}
+	if (!Refused.IsOk())
+	{
+		if (OnDone)
+		{
+			OnDone(Refused, FSideQuestScoreResult());
+		}
 		return;
 	}
 
-	FString Body = FString::Printf(TEXT("{\"score\":%s"), *FString::SanitizeFloat(Score));
-	if (!MetadataJson.IsEmpty())
+	const TSharedRef<FJsonObject> Body = MakeShared<FJsonObject>();
+	Body->SetNumberField(TEXT("score"), Score);
+	if (Metadata.IsValid())
 	{
-		TSharedPtr<FJsonObject> Metadata;
-		if (!SideQuestPrivate::ParseObject(MetadataJson, Metadata))
-		{
-			Refuse(TEXT("score_refused"), TEXT("metadata must be a JSON object."));
-			return;
-		}
-		Body += TEXT(",\"metadata\":") + SideQuestPrivate::WriteObject(Metadata);
+		Body->SetField(TEXT("metadata"), Metadata);
 	}
 	if (!Detail.IsEmpty())
 	{
-		const TSharedPtr<FJsonObject> Fields = MakeShared<FJsonObject>();
-		Fields->SetStringField(TEXT("detail"), Detail);
-		// {"detail":"..."} without its opening brace; its closing one ends the body.
-		Body += TEXT(",") + SideQuestPrivate::WriteObject(Fields).RightChop(1);
+		Body->SetStringField(TEXT("detail"), Detail);
 	}
-	else
-	{
-		Body += TEXT("}");
-	}
-
 	const FString Path = FString::Printf(TEXT("/leaderboards/%s/scores"), *FGenericPlatformHttp::UrlEncode(Id));
-	Send(TEXT("POST"), Path, SideQuestPrivate::Utf8(Body), TEXT("application/json"), Retries, [OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
+	Send(TEXT("POST"), Path, Body, [OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
 	{
 		FSideQuestScoreResult Result;
 		if (Error.IsOk())
@@ -517,54 +627,32 @@ void USideQuestSubsystem::SubmitScore(double Score, FOnScore OnDone, const FStri
 
 void USideQuestSubsystem::GetAchievements(FOnAchievements OnDone)
 {
-	Send(TEXT("GET"), TEXT("/achievements"), {}, FString(), Retries, [OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
+	Send(TEXT("GET"), TEXT("/achievements"), nullptr, [OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
 	{
-		TArray<FSideQuestAchievement> Achievements;
-		const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
-		if (Error.IsOk() && Json->TryGetArrayField(TEXT("achievements"), Values) && Values)
+		TArray<FSideQuestAchievement> List;
+		for (const TSharedPtr<FJsonObject>& Item : SideQuestPrivate::Objects(Json, TEXT("achievements")))
 		{
-			for (const TSharedPtr<FJsonValue>& Value : *Values)
-			{
-				if (!Value.IsValid() || Value->Type != EJson::Object)
-				{
-					continue;
-				}
-				const TSharedPtr<FJsonObject> Item = Value->AsObject();
-				FSideQuestAchievement& Achievement = Achievements.AddDefaulted_GetRef();
-				Achievement.Id = SideQuestPrivate::Text(Item, TEXT("id"));
-				Achievement.Name = SideQuestPrivate::Text(Item, TEXT("name"));
-				Achievement.Description = SideQuestPrivate::Text(Item, TEXT("description"));
-				Achievement.bHidden = SideQuestPrivate::Flag(Item, TEXT("hidden"));
-				Achievement.Goal = static_cast<int32>(SideQuestPrivate::Number(Item, TEXT("goal")));
-				Achievement.IconUrl = SideQuestPrivate::Text(Item, TEXT("icon"));
-				Achievement.bUnlocked = SideQuestPrivate::Flag(Item, TEXT("unlocked"));
-				Achievement.UnlockedAt = SideQuestPrivate::Date(Item, TEXT("unlockedAt"));
-				Achievement.Progress = static_cast<int32>(SideQuestPrivate::Number(Item, TEXT("progress")));
-			}
+			FSideQuestAchievement& Achievement = List.AddDefaulted_GetRef();
+			Achievement.Id = SideQuestPrivate::Text(Item, TEXT("id"));
+			Achievement.Name = SideQuestPrivate::Text(Item, TEXT("name"));
+			Achievement.Description = SideQuestPrivate::Text(Item, TEXT("description"));
+			Achievement.bHidden = SideQuestPrivate::Flag(Item, TEXT("hidden"));
+			Achievement.Goal = static_cast<int32>(SideQuestPrivate::Number(Item, TEXT("goal")));
+			Achievement.IconUrl = SideQuestPrivate::Text(Item, TEXT("icon"));
+			Achievement.bUnlocked = SideQuestPrivate::Flag(Item, TEXT("unlocked"));
+			Achievement.UnlockedAt = SideQuestPrivate::Date(Item, TEXT("unlockedAt"));
+			Achievement.Progress = static_cast<int32>(SideQuestPrivate::Number(Item, TEXT("progress")));
 		}
 		if (OnDone)
 		{
-			OnDone(Error, Achievements);
+			OnDone(Error, List);
 		}
 	});
 }
 
 void USideQuestSubsystem::UnlockAchievement(const FString& AchievementId, FOnAchievement OnDone, bool bNotify)
 {
-	if (const FSideQuestAchievementResult* Known = Achieved.Find(AchievementId))
-	{
-		if (Known->bUnlocked)
-		{
-			FSideQuestAchievementResult Result = *Known;
-			Result.bNewlyUnlocked = false;
-			if (OnDone)
-			{
-				OnDone(FSideQuestError(), Result);
-			}
-			return;
-		}
-	}
-	SendAchievement(AchievementId, TEXT("unlock"), bNotify ? TEXT("{}") : TEXT("{\"notify\":false}"), MoveTemp(OnDone));
+	Report(AchievementId, SideQuestPrivate::UnlockProgress, bNotify, MoveTemp(OnDone));
 }
 
 void USideQuestSubsystem::SetAchievementProgress(const FString& AchievementId, int32 Progress, FOnAchievement OnDone, bool bNotify)
@@ -578,45 +666,127 @@ void USideQuestSubsystem::SetAchievementProgress(const FString& AchievementId, i
 		}
 		return;
 	}
-	if (const FSideQuestAchievementResult* Known = Achieved.Find(AchievementId))
-	{
-		if (Known->bUnlocked || Progress <= Known->Progress)
-		{
-			FSideQuestAchievementResult Result = *Known;
-			Result.bNewlyUnlocked = false;
-			if (OnDone)
-			{
-				OnDone(FSideQuestError(), Result);
-			}
-			return;
-		}
-	}
-	const FString Body = FString::Printf(TEXT("{\"progress\":%d%s}"), Progress, bNotify ? TEXT("") : TEXT(",\"notify\":false"));
-	SendAchievement(AchievementId, TEXT("progress"), Body, MoveTemp(OnDone));
+	Report(AchievementId, Progress, bNotify, MoveTemp(OnDone));
 }
 
-void USideQuestSubsystem::SendAchievement(const FString& AchievementId, const FString& Action, const FString& Body, FOnAchievement OnDone)
+// There is never more than one request per achievement on its way. Calls that
+// ask for no more than it does share its answer; the others wait for it, and
+// then go out as one, with the highest progress.
+void USideQuestSubsystem::Report(const FString& AchievementId, int64 Progress, bool bNotify, FOnAchievement OnDone)
 {
-	const FString Path = FString::Printf(TEXT("/achievements/%s/%s"), *FGenericPlatformHttp::UrlEncode(AchievementId), *Action);
-	Send(TEXT("POST"), Path, SideQuestPrivate::Utf8(Body), TEXT("application/json"), Retries, [this, AchievementId, OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
+	if (!IsAvailable())
 	{
+		if (OnDone)
+		{
+			OnDone(Fail(TEXT("unavailable"), FString()), FSideQuestAchievementResult());
+		}
+		return;
+	}
+
+	TSharedPtr<FAchievementState>& Slot = Achievements.FindOrAdd(AchievementId);
+	if (!Slot.IsValid())
+	{
+		Slot = MakeShared<FAchievementState>();
+	}
+	// Outlives a callback that calls Configure.
+	const TSharedRef<FAchievementState> State = Slot.ToSharedRef();
+
+	if (State->Known.IsSet() && (State->Known->bUnlocked || Progress <= State->Known->Progress))
+	{
+		if (OnDone)
+		{
+			OnDone(FSideQuestError(), State->Known.GetValue());
+		}
+		return;
+	}
+	const FAchievementState::FRefusal& Refusal = Progress == SideQuestPrivate::UnlockProgress ? State->UnlockRefusal : State->ProgressRefusal;
+	if (!Refusal.Error.IsOk() && FPlatformTime::Seconds() - Refusal.At < SideQuestPrivate::RefusedSeconds)
+	{
+		if (OnDone)
+		{
+			OnDone(Refusal.Error, FSideQuestAchievementResult());
+		}
+		return;
+	}
+
+	if (!State->bSending)
+	{
+		SendReport(State, AchievementId, Progress, bNotify, MoveTemp(OnDone));
+	}
+	else if (Progress <= State->Progress)
+	{
+		if (OnDone)
+		{
+			State->Sharing.Add(MoveTemp(OnDone));
+		}
+	}
+	else
+	{
+		State->Highest = FMath::Max(State->Highest, Progress);
+		// The first one is there to be sent, the others for their answer.
+		if (OnDone || State->Waiting.Num() == 0)
+		{
+			State->Waiting.Add({ MoveTemp(OnDone), bNotify });
+		}
+	}
+}
+
+void USideQuestSubsystem::SendReport(const TSharedRef<FAchievementState>& State, const FString& AchievementId, int64 Progress, bool bNotify, FOnAchievement OnDone)
+{
+	const bool bUnlock = Progress == SideQuestPrivate::UnlockProgress;
+	const TSharedRef<FJsonObject> Body = MakeShared<FJsonObject>();
+	if (!bUnlock)
+	{
+		Body->SetNumberField(TEXT("progress"), static_cast<double>(Progress));
+	}
+	if (!bNotify)
+	{
+		Body->SetBoolField(TEXT("notify"), false);
+	}
+
+	State->bSending = true;
+	State->Progress = Progress;
+	State->Highest = 0;
+	const FString Path = FString::Printf(TEXT("/achievements/%s/%s"), *FGenericPlatformHttp::UrlEncode(AchievementId), bUnlock ? TEXT("unlock") : TEXT("progress"));
+	Send(TEXT("POST"), Path, Body, [this, State, AchievementId, bUnlock, OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
+	{
+		State->bSending = false;
+		const TArray<FOnAchievement> Sharing = MoveTemp(State->Sharing);
+		TArray<FAchievementState::FWaiting> Waiting = MoveTemp(State->Waiting);
+		const int64 Highest = State->Highest;
+
 		FSideQuestAchievementResult Result;
 		if (Error.IsOk())
 		{
 			Result = SideQuestPrivate::ToAchievementResult(Json);
-			// A test token stores nothing, so there is nothing to remember.
-			if (Result.bStored)
-			{
-				Achieved.Add(AchievementId, Result);
-			}
+			State->Known = Result;
+			State->Known->bNewlyUnlocked = false;
 			if (Result.bNewlyUnlocked)
 			{
 				OnAchievementUnlocked.Broadcast(AchievementId, Result);
 			}
 		}
+		else if (Error.Status >= 400 && Error.Status < 500 && !Error.Code.StartsWith(TEXT("http_")))
+		{
+			// The API's own refusal, not a proxy's: asking again would change nothing.
+			FAchievementState::FRefusal& Refusal = bUnlock ? State->UnlockRefusal : State->ProgressRefusal;
+			Refusal.Error = Error;
+			Refusal.At = FPlatformTime::Seconds();
+		}
+
 		if (OnDone)
 		{
 			OnDone(Error, Result);
+		}
+		// It is newly unlocked for one call only.
+		Result.bNewlyUnlocked = false;
+		for (const FOnAchievement& Shared : Sharing)
+		{
+			Shared(Error, Result);
+		}
+		for (FAchievementState::FWaiting& Next : Waiting)
+		{
+			Report(AchievementId, Highest, Next.bNotify, MoveTemp(Next.OnDone));
 		}
 	});
 }
@@ -628,7 +798,7 @@ void USideQuestSubsystem::TakeScreenshot(FOnScreenshot OnDone, int32 Quality, bo
 	FSideQuestError Error;
 	if (!IsAvailable())
 	{
-		Error = Fail(TEXT("unavailable"), TEXT(""));
+		Error = Fail(TEXT("unavailable"), FString());
 	}
 	else if (bScreenshotPending)
 	{
@@ -637,6 +807,11 @@ void USideQuestSubsystem::TakeScreenshot(FOnScreenshot OnDone, int32 Quality, bo
 	else if (!GEngine || !GEngine->GameViewport)
 	{
 		Error = Fail(TEXT("not_an_image"), TEXT("There is no game viewport to capture."));
+	}
+	else if (GEngine->GameViewport->Viewport && GEngine->GameViewport->Viewport->GetSceneHDREnabled())
+	{
+		// The engine would write the picture to a file instead of handing it over.
+		Error = Fail(TEXT("not_an_image"), TEXT("An HDR display output can't be captured."));
 	}
 	if (!Error.IsOk())
 	{
@@ -655,6 +830,15 @@ void USideQuestSubsystem::TakeScreenshot(FOnScreenshot OnDone, int32 Quality, bo
 	ScreenshotCapturedHandle = UGameViewportClient::OnScreenshotCaptured().AddUObject(this, &USideQuestSubsystem::HandleScreenshotCaptured);
 	ScreenshotProcessedHandle = FScreenshotRequest::OnScreenshotRequestProcessed().AddUObject(this, &USideQuestSubsystem::HandleScreenshotProcessed);
 	FScreenshotRequest::RequestScreenshot(bShowUI);
+	FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(this, [this, Waiting = ScreenshotCapturedHandle](float)
+	{
+		if (ScreenshotCapturedHandle == Waiting)
+		{
+			FScreenshotRequest::Reset();
+			HandleScreenshotProcessed();
+		}
+		return false;
+	}), SideQuestPrivate::FrameSeconds);
 }
 
 void USideQuestSubsystem::StopWaitingForScreenshot()
@@ -681,13 +865,12 @@ void USideQuestSubsystem::HandleScreenshotCaptured(int32 Width, int32 Height, co
 	}
 
 	// The bitmap only lives for this call: copy it, then encode off the game thread.
-	TArray<FColor> Pixels = Bitmap;
-	const int32 Quality = ScreenshotQuality;
 	TWeakObjectPtr<USideQuestSubsystem> WeakThis(this);
-	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [WeakThis, Pixels = MoveTemp(Pixels), Width, Height, Quality]()
+	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [WeakThis, Pixels = Bitmap, Width, Height, Quality = ScreenshotQuality]()
 	{
 		TArray64<uint8> Encoded;
-		const bool bEncoded = FImageUtils::CompressImage(Encoded, TEXT("jpg"), FImageView(Pixels.GetData(), Width, Height), Quality);
+		const FImageView Image(Pixels.GetData(), Width, Height, EGammaSpace::sRGB);
+		const bool bEncoded = FImageUtils::CompressImage(Encoded, TEXT("jpg"), Image, Quality);
 		TArray<uint8> Jpeg;
 		if (bEncoded && Encoded.Num() > 0 && Encoded.Num() < MAX_int32)
 		{
@@ -696,7 +879,7 @@ void USideQuestSubsystem::HandleScreenshotCaptured(int32 Width, int32 Height, co
 		AsyncTask(ENamedThreads::GameThread, [WeakThis, Jpeg = MoveTemp(Jpeg)]()
 		{
 			USideQuestSubsystem* Self = WeakThis.Get();
-			if (!Self)
+			if (!Self || Self->bOver)
 			{
 				return;
 			}
@@ -719,7 +902,7 @@ void USideQuestSubsystem::HandleScreenshotCaptured(int32 Width, int32 Height, co
 void USideQuestSubsystem::HandleScreenshotProcessed()
 {
 	// Runs after every screenshot request. Still waiting means the frame never
-	// came (an HDR display, a viewport that can't be read).
+	// came (a viewport that can't be read).
 	if (ScreenshotCapturedHandle.IsValid())
 	{
 		StopWaitingForScreenshot();
@@ -750,8 +933,8 @@ void USideQuestSubsystem::UploadScreenshot(const TArray<uint8>& ImageBytes, FOnS
 		return;
 	}
 	// Never retried: a second attempt could save the picture twice.
-	Send(TEXT("POST"), TEXT("/screenshots"), ImageBytes, ContentType.IsEmpty() ? SideQuestPrivate::SniffContentType(ImageBytes) : ContentType, 0,
-		[OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
+	SendBytes(TEXT("POST"), TEXT("/screenshots"), ImageBytes, ContentType.IsEmpty() ? SideQuestPrivate::SniffContentType(ImageBytes) : ContentType,
+		0, FMath::Max(TimeoutSeconds, SideQuestPrivate::UploadSeconds), [OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)
 		{
 			FSideQuestScreenshotResult Result;
 			if (Error.IsOk())
@@ -786,21 +969,31 @@ FSideQuestError USideQuestSubsystem::Fail(const FString& Code, const FString& Me
 	return Error;
 }
 
-void USideQuestSubsystem::Send(const FString& Verb, const FString& Path, TArray<uint8> Body, const FString& ContentType, int32 MaxRetries, FOnJson OnDone)
+void USideQuestSubsystem::Send(const FString& Verb, const FString& Path, const TSharedPtr<FJsonObject>& Body, FOnJson OnDone)
+{
+	SendBytes(Verb, Path, Body.IsValid() ? SideQuestPrivate::Utf8(SideQuestPrivate::WriteObject(Body.ToSharedRef())) : TArray<uint8>(),
+		TEXT("application/json"), Retries, TimeoutSeconds, MoveTemp(OnDone));
+}
+
+void USideQuestSubsystem::SendBytes(const FString& Verb, const FString& Path, TArray<uint8> Body, const FString& ContentType, int32 MaxRetries, float Timeout, FOnJson OnDone)
 {
 	if (!IsAvailable())
 	{
 		if (OnDone)
 		{
-			OnDone(Fail(TEXT("unavailable"), TEXT("")), nullptr);
+			OnDone(Fail(TEXT("unavailable"), FString()), nullptr);
 		}
 		return;
 	}
 	const TSharedRef<FPendingRequest> Pending = MakeShared<FPendingRequest>();
 	Pending->Verb = Verb;
 	Pending->Path = Path;
+	// Where it goes and for whom is settled now, whatever Configure sets until the last attempt.
+	Pending->Url = ApiUrl + Path;
+	Pending->Authorization = TEXT("Bearer ") + Token;
 	Pending->Body = MoveTemp(Body);
 	Pending->ContentType = ContentType;
+	Pending->Timeout = FMath::Max(1.0f, Timeout);
 	Pending->MaxRetries = FMath::Max(0, MaxRetries);
 	Pending->OnDone = MoveTemp(OnDone);
 	Attempt(Pending);
@@ -809,9 +1002,9 @@ void USideQuestSubsystem::Send(const FString& Verb, const FString& Path, TArray<
 void USideQuestSubsystem::Attempt(const TSharedRef<FPendingRequest>& Pending)
 {
 	const TSharedRef<IHttpRequest, ESPMode::ThreadSafe> Request = FHttpModule::Get().CreateRequest();
-	Request->SetURL(ApiUrl + Pending->Path);
+	Request->SetURL(Pending->Url);
 	Request->SetVerb(Pending->Verb);
-	Request->SetHeader(TEXT("Authorization"), TEXT("Bearer ") + Token);
+	Request->SetHeader(TEXT("Authorization"), Pending->Authorization);
 	Request->SetHeader(TEXT("Accept"), TEXT("application/json"));
 	Request->SetHeader(TEXT("User-Agent"), SideQuestPrivate::UserAgent);
 	if (Pending->Body.Num() > 0)
@@ -819,21 +1012,24 @@ void USideQuestSubsystem::Attempt(const TSharedRef<FPendingRequest>& Pending)
 		Request->SetHeader(TEXT("Content-Type"), Pending->ContentType);
 		Request->SetContent(Pending->Body);
 	}
-	const float Timeout = FMath::Max(1.0f, TimeoutSeconds);
-	Request->SetTimeout(Timeout);
+	Request->SetTimeout(Pending->Timeout);
 
 	const double StartedAt = FPlatformTime::Seconds();
 	Pending->bAnswered = false;
-	Request->OnProcessRequestComplete().BindWeakLambda(this, [this, Pending, StartedAt, Timeout](FHttpRequestPtr, FHttpResponsePtr Response, bool bSucceeded)
+	Request->OnProcessRequestComplete().BindWeakLambda(this, [this, Pending, StartedAt](FHttpRequestPtr, FHttpResponsePtr Response, bool bSucceeded)
 	{
 		Pending->bAnswered = true;
+		if (bOver)
+		{
+			return;
+		}
 		FSideQuestError Error;
 		TSharedPtr<FJsonObject> Json;
 		const int32 Status = Response.IsValid() ? Response->GetResponseCode() : 0;
 		if (!bSucceeded || !Response.IsValid() || Status <= 0)
 		{
-			Error = FPlatformTime::Seconds() - StartedAt >= Timeout - 0.05
-				? FSideQuestError(TEXT("timeout"), FString::Printf(TEXT("No answer within %g s."), Timeout))
+			Error = FPlatformTime::Seconds() - StartedAt >= Pending->Timeout - 0.05
+				? FSideQuestError(TEXT("timeout"), FString::Printf(TEXT("No answer within %g s."), Pending->Timeout))
 				: FSideQuestError(TEXT("network"), TEXT("The request failed."));
 		}
 		else
@@ -869,7 +1065,10 @@ void USideQuestSubsystem::Attempt(const TSharedRef<FPendingRequest>& Pending)
 			Pending->Attempts++;
 			FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateWeakLambda(this, [this, Pending](float)
 			{
-				Attempt(Pending);
+				if (!bOver)
+				{
+					Attempt(Pending);
+				}
 				return false;
 			}), Delay);
 			return;
@@ -880,7 +1079,7 @@ void USideQuestSubsystem::Attempt(const TSharedRef<FPendingRequest>& Pending)
 	// A request that can't start usually still answers through its delegate.
 	if (!Request->ProcessRequest() && !Pending->bAnswered)
 	{
-		Pending->bAnswered = true;
+		Request->OnProcessRequestComplete().Unbind();
 		Finish(Pending, FSideQuestError(TEXT("network"), TEXT("The request could not be sent.")), nullptr);
 	}
 }
