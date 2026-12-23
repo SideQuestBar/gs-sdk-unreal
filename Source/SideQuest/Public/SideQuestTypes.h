@@ -116,6 +116,10 @@ struct SIDEQUEST_API FSideQuestLeaderboardEntry
 	UPROPERTY(BlueprintReadOnly, Category = "SideQuest")
 	FDateTime AchievedAt;
 
+	/** The short text shown next to the score; empty when the game sent none. */
+	UPROPERTY(BlueprintReadOnly, Category = "SideQuest")
+	FString Detail;
+
 	/** The JSON object the game sent with the score; empty when it sent none. */
 	UPROPERTY(BlueprintReadOnly, Category = "SideQuest")
 	FString MetadataJson;

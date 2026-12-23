@@ -90,7 +90,7 @@ Callbacks run on the game thread. If the object a lambda captures can go away be
 
 | `USideQuestSubsystem`                                                              |                                                                       |
 | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `SubmitScore(Score, OnDone, MetadataJson, LeaderboardId)`                          | A time is sent in **milliseconds**. `MetadataJson` is a JSON object up to 1 KiB. |
+| `SubmitScore(Score, OnDone, MetadataJson, LeaderboardId, Detail)`                  | A time is sent in **milliseconds**. `MetadataJson` is a JSON object up to 1 KiB. `Detail` is a short text about the run (the car, the character), shown in parentheses next to the score, cut to 64 characters. |
 | `GetLeaderboard(OnDone, Period, Limit, Offset, LeaderboardId, Key)`                | `Key` asks for an earlier day, month or year: `2026-12-16`, `2026-11`, `2025`. |
 | `GetLeaderboards(OnDone)`                                                          |                                                                       |
 | `UnlockAchievement(AchievementId, OnDone, bNotify)`                                | `bNotify = false` when your game shows its own "unlocked" message.    |

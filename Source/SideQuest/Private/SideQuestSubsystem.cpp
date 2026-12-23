@@ -172,6 +172,7 @@ namespace SideQuestPrivate
 		Entry.Name = Text(Json, TEXT("name"));
 		Entry.Score = Number(Json, TEXT("score"));
 		Entry.AchievedAt = Date(Json, TEXT("achievedAt"));
+		Entry.Detail = Text(Json, TEXT("detail"));
 		Entry.MetadataJson = WriteObject(Object(Json, TEXT("metadata")));
 		Entry.bIsMe = Flag(Json, TEXT("me"));
 		return Entry;
@@ -435,7 +436,7 @@ void USideQuestSubsystem::GetLeaderboard(FOnLeaderboard OnDone, ESideQuestPeriod
 	});
 }
 
-void USideQuestSubsystem::SubmitScore(double Score, FOnScore OnDone, const FString& MetadataJson, const FString& InLeaderboardId)
+void USideQuestSubsystem::SubmitScore(double Score, FOnScore OnDone, const FString& MetadataJson, const FString& InLeaderboardId, const FString& Detail)
 {
 	const auto Refuse = [this, &OnDone](const TCHAR* Code, const TCHAR* Message)
 	{
@@ -469,7 +470,17 @@ void USideQuestSubsystem::SubmitScore(double Score, FOnScore OnDone, const FStri
 		}
 		Body += TEXT(",\"metadata\":") + SideQuestPrivate::WriteObject(Metadata);
 	}
-	Body += TEXT("}");
+	if (!Detail.IsEmpty())
+	{
+		const TSharedPtr<FJsonObject> Fields = MakeShared<FJsonObject>();
+		Fields->SetStringField(TEXT("detail"), Detail);
+		// {"detail":"..."} without its opening brace; its closing one ends the body.
+		Body += TEXT(",") + SideQuestPrivate::WriteObject(Fields).RightChop(1);
+	}
+	else
+	{
+		Body += TEXT("}");
+	}
 
 	const FString Path = FString::Printf(TEXT("/leaderboards/%s/scores"), *FGenericPlatformHttp::UrlEncode(Id));
 	Send(TEXT("POST"), Path, SideQuestPrivate::Utf8(Body), TEXT("application/json"), Retries, [OnDone = MoveTemp(OnDone)](const FSideQuestError& Error, const TSharedPtr<FJsonObject>& Json)

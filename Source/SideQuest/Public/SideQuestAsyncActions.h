@@ -43,9 +43,10 @@ public:
 	 * kept, so send every score. A time is sent in milliseconds.
 	 * @param MetadataJson   A JSON object up to 1 KiB, kept with the player's best.
 	 * @param LeaderboardId  Default: the launch option's leaderboard.
+	 * @param Detail         A short text about the run (the car, the character), shown in parentheses next to the score. Cut to 64 characters.
 	 */
-	UFUNCTION(BlueprintCallable, Category = "SideQuest", meta = (BlueprintInternalUseOnly = "true", WorldContext = "WorldContextObject", DisplayName = "SideQuest Submit Score", AdvancedDisplay = "MetadataJson,LeaderboardId"))
-	static USideQuestSubmitScore* SubmitScore(UObject* WorldContextObject, double Score, FString MetadataJson, FString LeaderboardId);
+	UFUNCTION(BlueprintCallable, Category = "SideQuest", meta = (BlueprintInternalUseOnly = "true", WorldContext = "WorldContextObject", DisplayName = "SideQuest Submit Score", AdvancedDisplay = "MetadataJson,LeaderboardId,Detail"))
+	static USideQuestSubmitScore* SubmitScore(UObject* WorldContextObject, double Score, FString MetadataJson, FString LeaderboardId, FString Detail);
 
 	UPROPERTY(BlueprintAssignable)
 	FSideQuestScoreDelegate OnSuccess;
@@ -59,6 +60,7 @@ private:
 	double Score = 0.0;
 	FString MetadataJson;
 	FString LeaderboardId;
+	FString Detail;
 };
 
 /** Reads one page of a leaderboard. */

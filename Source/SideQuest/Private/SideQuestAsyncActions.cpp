@@ -20,12 +20,13 @@ USideQuestSubsystem* USideQuestAsyncAction::Subsystem(FSideQuestError& OutError)
 	return Result;
 }
 
-USideQuestSubmitScore* USideQuestSubmitScore::SubmitScore(UObject* WorldContextObject, double InScore, FString InMetadataJson, FString InLeaderboardId)
+USideQuestSubmitScore* USideQuestSubmitScore::SubmitScore(UObject* WorldContextObject, double InScore, FString InMetadataJson, FString InLeaderboardId, FString InDetail)
 {
 	USideQuestSubmitScore* Action = NewObject<USideQuestSubmitScore>();
 	Action->Score = InScore;
 	Action->MetadataJson = InMetadataJson;
 	Action->LeaderboardId = InLeaderboardId;
+	Action->Detail = InDetail;
 	Action->Begin(WorldContextObject);
 	return Action;
 }
@@ -48,7 +49,7 @@ void USideQuestSubmitScore::Activate()
 			(Error.IsOk() ? Self->OnSuccess : Self->OnFailure).Broadcast(Result, Error);
 			Self->SetReadyToDestroy();
 		}
-	}, MetadataJson, LeaderboardId);
+	}, MetadataJson, LeaderboardId, Detail);
 }
 
 USideQuestGetLeaderboard* USideQuestGetLeaderboard::GetLeaderboard(UObject* WorldContextObject, ESideQuestPeriod InPeriod, int32 InLimit, int32 InOffset, FString InLeaderboardId, FString InKey)

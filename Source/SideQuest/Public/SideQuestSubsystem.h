@@ -114,12 +114,15 @@ public:
 	 * sent in milliseconds.
 	 * @param MetadataJson     A JSON object up to 1 KiB, kept with the player's best.
 	 * @param InLeaderboardId  Default: the launch option's leaderboard.
+	 * @param Detail           A short text about the run (the car, the character), shown in
+	 *                         parentheses next to the score. Cut to 64 characters.
 	 */
 	void SubmitScore(
 		double Score,
 		FOnScore OnDone = nullptr,
 		const FString& MetadataJson = FString(),
-		const FString& InLeaderboardId = FString());
+		const FString& InLeaderboardId = FString(),
+		const FString& Detail = FString());
 
 	/** The game's achievements with the player's progress, secret ones included. */
 	void GetAchievements(FOnAchievements OnDone);
